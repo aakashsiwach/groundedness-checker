@@ -1,8 +1,9 @@
 """A deterministic, sentence-level groundedness checker.
 
-This deliberately small baseline uses normalized token overlap. It is useful
-for demonstrating the input/output contract and test cases, but it is not a
-semantic entailment model and should not be used as a production fact checker.
+This deliberately small baseline uses normalized token overlap with a
+high-priority check for conflicting numeric values. It is useful for
+demonstrating the input/output contract, but it is not a semantic entailment
+model and should not be used as a production fact checker.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ _STOP_WORDS = {
 }
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+_NUMBER_RE = re.compile(r"\b\d+(?:\.\d+)?\b")
 _SENTENCE_RE = re.compile(r"(?<=[.!?])\s+|[\r\n]+")
 
 
@@ -35,6 +37,11 @@ def _tokens(text: str) -> set[str]:
         for token in _TOKEN_RE.findall(text.lower())
         if token not in _STOP_WORDS
     }
+
+
+def _numbers(text: str) -> set[str]:
+    """Return numeric values that should not be silently mismatched."""
+    return set(_NUMBER_RE.findall(text))
 
 
 def _split_sentences(text: str) -> list[str]:
@@ -51,6 +58,8 @@ def _validate_text(reference_text: str, answer_text: str) -> None:
 
 def _evaluate_claim(claim: str, reference_sentences: Iterable[str]) -> ClaimVerdict:
     claim_tokens = _tokens(claim)
+    claim_numbers = _numbers(claim)
+
     if not claim_tokens:
         return ClaimVerdict(
             claim=claim,
@@ -64,10 +73,20 @@ def _evaluate_claim(claim: str, reference_sentences: Iterable[str]) -> ClaimVerd
         evidence_tokens = _tokens(sentence)
         if not evidence_tokens:
             continue
-        intersection = claim_tokens & evidence_tokens
-        # Claim coverage asks what fraction of the claim's content words occur
-        # in a reference sentence. It is intentionally simple and explainable.
-        score = len(intersection) / len(claim_tokens)
+
+        evidence_numbers = _numbers(sentence)
+        # A numeric detail is material in policy text. If both sides state
+        # numbers but those values differ, this sentence cannot support the
+        # claim even when most surrounding words are identical.
+        if claim_numbers and evidence_numbers and claim_numbers != evidence_numbers:
+            score = 0.0
+            intersection: set[str] = set()
+        else:
+            intersection = claim_tokens & evidence_tokens
+            # Claim coverage asks what fraction of the claim's content words
+            # occur in one reference sentence.
+            score = len(intersection) / len(claim_tokens)
+
         scored.append((score, sentence, intersection))
 
     if not scored:
@@ -82,24 +101,33 @@ def _evaluate_claim(claim: str, reference_sentences: Iterable[str]) -> ClaimVerd
     best_matches = [item for item in scored if item[0] == best_score]
     evidence = [item[1] for item in best_matches if item[0] > 0]
 
+    matched_count = len(max(best_matches, key=lambda item: len(item[2]))[2])
+    total_count = len(claim_tokens)
+
     if best_score >= 0.80:
         verdict = "supported"
         explanation = (
-            f"{len(max(best_matches, key=lambda item: len(item[2]))[2])} of "
-            f"{len(claim_tokens)} claim content terms match a reference sentence."
+            f"{matched_count} of {total_count} claim content terms match a "
+            "reference sentence."
         )
     elif best_score >= 0.40:
         verdict = "partially_supported"
         explanation = (
-            f"{len(max(best_matches, key=lambda item: len(item[2]))[2])} of "
-            f"{len(claim_tokens)} claim content terms match a reference sentence."
+            f"{matched_count} of {total_count} claim content terms match a "
+            "reference sentence."
         )
     else:
         verdict = "unsupported"
-        explanation = (
-            f"Only {len(max(best_matches, key=lambda item: len(item[2]))[2])} of "
-            f"{len(claim_tokens)} claim content terms match a reference sentence."
-        )
+        if claim_numbers and any(
+            _numbers(sentence) and _numbers(sentence) != claim_numbers
+            for sentence in reference_sentences
+        ):
+            explanation = "The claim's numeric value conflicts with the reference."
+        else:
+            explanation = (
+                f"Only {matched_count} of {total_count} claim content terms "
+                "match a reference sentence."
+            )
 
     return ClaimVerdict(
         claim=claim,
@@ -114,11 +142,11 @@ def check_groundedness(reference_text: str, answer_text: str) -> CheckResult:
 
     Verdicts:
       * supported: at least 80% of claim content tokens occur in one reference
-        sentence;
-      * partially_supported: 40%-79% match;
-      * unsupported: less than 40% match.
+        sentence, with no conflicting numeric value;
+      * partially_supported: 40%-79% lexical coverage;
+      * unsupported: less than 40% lexical coverage or a numeric conflict.
 
-    These are lexical coverage thresholds, not proof of logical entailment.
+    These are lexical heuristics, not proof of logical entailment.
     """
     _validate_text(reference_text, answer_text)
     reference_sentences = _split_sentences(reference_text)
