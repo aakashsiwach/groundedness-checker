@@ -1,9 +1,8 @@
 """A deterministic, sentence-level groundedness checker.
 
 This deliberately small baseline uses normalized token overlap with a
-high-priority check for conflicting numeric values. It is useful for
-demonstrating the input/output contract, but it is not a semantic entailment
-model and should not be used as a production fact checker.
+high-priority check for numeric values. It demonstrates the evaluation
+contract, but is not a semantic entailment model or production fact checker.
 """
 
 from __future__ import annotations
@@ -13,8 +12,6 @@ from collections.abc import Iterable
 
 from .models import CheckResult, ClaimVerdict
 
-# Common grammatical words carry little grounding signal. Keep content words
-# and numbers so key policy details such as "30 days" remain significant.
 _STOP_WORDS = {
     "a", "an", "and", "are", "as", "at", "be", "been", "being", "by",
     "can", "could", "did", "do", "does", "for", "from", "had", "has",
@@ -75,16 +72,14 @@ def _evaluate_claim(claim: str, reference_sentences: Iterable[str]) -> ClaimVerd
             continue
 
         evidence_numbers = _numbers(sentence)
-        # A numeric detail is material in policy text. If both sides state
-        # numbers but those values differ, this sentence cannot support the
-        # claim even when most surrounding words are identical.
-        if claim_numbers and evidence_numbers and claim_numbers != evidence_numbers:
+        # A number in the claim must also appear in the supporting sentence.
+        # This prevents "30 days" from supporting "60 days", or an unstated
+        # duration from being accepted merely because surrounding words match.
+        if claim_numbers and not claim_numbers.issubset(evidence_numbers):
             score = 0.0
             intersection: set[str] = set()
         else:
             intersection = claim_tokens & evidence_tokens
-            # Claim coverage asks what fraction of the claim's content words
-            # occur in one reference sentence.
             score = len(intersection) / len(claim_tokens)
 
         scored.append((score, sentence, intersection))
@@ -118,11 +113,14 @@ def _evaluate_claim(claim: str, reference_sentences: Iterable[str]) -> ClaimVerd
         )
     else:
         verdict = "unsupported"
-        if claim_numbers and any(
-            _numbers(sentence) and _numbers(sentence) != claim_numbers
+        if claim_numbers and not any(
+            claim_numbers.issubset(_numbers(sentence))
             for sentence in reference_sentences
         ):
-            explanation = "The claim's numeric value conflicts with the reference."
+            explanation = (
+                "The claim's numeric value is missing from or conflicts with "
+                "the reference."
+            )
         else:
             explanation = (
                 f"Only {matched_count} of {total_count} claim content terms "
@@ -140,11 +138,10 @@ def _evaluate_claim(claim: str, reference_sentences: Iterable[str]) -> ClaimVerd
 def check_groundedness(reference_text: str, answer_text: str) -> CheckResult:
     """Evaluate every sentence in an answer against a reference document.
 
-    Verdicts:
-      * supported: at least 80% of claim content tokens occur in one reference
-        sentence, with no conflicting numeric value;
+    Verdicts use the best single reference sentence for each claim:
+      * supported: at least 80% lexical coverage, with all claim numbers present;
       * partially_supported: 40%-79% lexical coverage;
-      * unsupported: less than 40% lexical coverage or a numeric conflict.
+      * unsupported: less than 40% coverage or unsupported numeric values.
 
     These are lexical heuristics, not proof of logical entailment.
     """
