@@ -34,6 +34,15 @@ def test_unsupported_claim():
     assert result.claims[0].evidence == []
 
 
+def test_numeric_claim_is_not_supported_when_reference_omits_number():
+    result = check_groundedness(
+        "Customers can return products after purchase.",
+        "Customers can return products within 30 days.",
+    )
+
+    assert result.claims[0].verdict != "supported"
+
+
 def test_partially_supported_answer_with_two_claims():
     result = check_groundedness(
         REFERENCE,
